@@ -56,17 +56,18 @@ for logo in logo.png logo_dark.png; do
     cp "$UI_DIR/public/assets/aisc.png" "litellm/proxy/$logo"
 done
 
-# Both logos live in the full-width top banner (LegalBanner), so hide the
+# Both logos live in the LegalBanner above the header, so hide the
 # sidebar's logo to avoid showing the branding twice. Done in CSS keyed on the
 # aria-label, which has outlived every rewrite of the surrounding markup.
 # Since upstream #50148 the label is the shell.nav.homeLink string, which
-# leftnav hands to the shared SidebarBrand. Chat passes its own label, so its
-# sidebar keeps the logo.
+# LeftNav hands to the shared SidebarBrand (upstream renamed leftnav.tsx to
+# LeftNav.tsx; case matters on the Linux runner even where macOS ignores it).
+# Chat passes its own label, so its sidebar keeps the logo.
 echo "Hiding sidebar logo..."
-if ! grep -qF 'homeLabel={t("shell.nav.homeLink")}' "$UI_DIR/src/components/leftnav.tsx" \
+if ! grep -qF 'homeLabel={t("shell.nav.homeLink")}' "$UI_DIR/src/components/LeftNav.tsx" \
   || ! grep -qF 'aria-label={homeLabel}' "$UI_DIR/src/components/shared/SidebarBrand.tsx" \
   || ! grep -qF '"homeLink": "LiteLLM home"' "$UI_DIR/src/i18n/locales/en.json"; then
-  echo "ERROR: the sidebar home link is no longer labelled \"LiteLLM home\" (leftnav.tsx, shared/SidebarBrand.tsx, en.json); upstream changed it, update aihpi/branding/apply.sh" >&2
+  echo "ERROR: the sidebar home link is no longer labelled \"LiteLLM home\" (LeftNav.tsx, shared/SidebarBrand.tsx, en.json); upstream changed it, update aihpi/branding/apply.sh" >&2
   exit 1
 fi
 HIDE_LOGO_RULE='a[aria-label="LiteLLM home"] { display: none; }'
@@ -119,35 +120,41 @@ open(path, "w").write(src)
 print("  applied")
 PY
 
-echo "Replacing login page wordmark with HPI title and logos..."
+# Since upstream #52789 both login cards render <LoginLogo />, so replacing that
+# component's body brands both. Whatever logo upstream puts inside, ours wins;
+# the build only fails if the component itself is renamed or removed.
+echo "Replacing login page logo with HPI title and logos..."
 if grep -q 'AI Model Hub' "$LOGIN_PAGE"; then
   echo "  already applied, skipping"
 else
   python3 - "$LOGIN_PAGE" <<'PY'
+import re
 import sys
 
 path = sys.argv[1]
-old = '<h2 className="text-3xl font-semibold text-foreground">{productNames.liteLLMWithLogo}</h2>'
 new = (
-    '<h2 className="text-3xl font-semibold text-foreground">AI Model Hub</h2>\n'
-    '                <p className="text-sm text-muted-foreground">'
-    'by KI-Servicezentrum Berlin-Brandenburg</p>\n'
-    '                <div className="mt-3 flex items-center justify-center gap-4">\n'
-    '                  <img src="/ui/assets/aisc.png" alt="KI Service Zentrum"'
-    ' className="h-12 w-auto object-contain" />\n'
-    '                  <img src="/ui/assets/BMFTR.png" alt="BMFTR"'
-    ' className="h-16 w-auto object-contain" />\n'
-    '                </div>'
+    "function LoginLogo() {\n"
+    "  return (\n"
+    '    <div className="text-center">\n'
+    '      <h2 className="text-3xl font-semibold text-foreground">AI Model Hub</h2>\n'
+    '      <p className="text-sm text-muted-foreground">by KI-Servicezentrum Berlin-Brandenburg</p>\n'
+    '      <div className="mt-3 flex items-center justify-center gap-4">\n'
+    '        <img src={uiHref("assets/aisc.png")} alt="KI Service Zentrum" className="h-12 w-auto object-contain" />\n'
+    '        <img src={uiHref("assets/BMFTR.png")} alt="BMFTR" className="h-16 w-auto object-contain" />\n'
+    "      </div>\n"
+    "    </div>\n"
+    "  );\n"
+    "}\n"
 )
 src = open(path).read()
-n = src.count(old)
-if n == 0:
+logo = re.compile(r"^function LoginLogo\(\) \{\n.*?^\}\n", re.M | re.S)
+if len(logo.findall(src)) != 1 or "<LoginLogo />" not in src or "uiHref" not in src:
     raise SystemExit(
-        f"ERROR: login wordmark not found in {path}; "
+        f"ERROR: LoginLogo component not found in {path}; "
         "upstream changed the login page, update aihpi/branding/apply.sh"
     )
-open(path, "w").write(src.replace(old, new))
-print(f"  applied to {n} headings")
+open(path, "w").write(logo.sub(lambda _: new, src))
+print(f"  applied to {src.count('<LoginLogo />')} login cards")
 PY
 fi
 
