@@ -16,10 +16,12 @@ from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.files import CREATE_FILE, FileRejected, OutputFile, add_file, create_file_spec, describe, make_file
 from app.litellm_client import Caller, LiteLLMGateway, McpTool
 from app.spec import AgentDefinition, Skill
 
 LOAD_SKILL = "load_skill"
+BUILT_IN_TOOLS = frozenset({LOAD_SKILL, CREATE_FILE})
 _OPENAI_NAME = re.compile(r"[^a-zA-Z0-9_-]")
 
 StatusCallback = Callable[[str], Awaitable[None]]
@@ -56,7 +58,7 @@ class ToolTable:
         for tool in tools:
             base = _OPENAI_NAME.sub("_", tool.qualified_name)[:64] or "tool"
             name, n = base, 1
-            while name in table.by_function or name == LOAD_SKILL:
+            while name in table.by_function or name in BUILT_IN_TOOLS:
                 n += 1
                 suffix = f"_{n}"
                 name = base[: 64 - len(suffix)] + suffix
@@ -166,8 +168,12 @@ async def run_agent(
     config: LoopConfig,
     on_status: StatusCallback,
     images: Sequence[InputImage] = (),
+    output_files: list[OutputFile] | None = None,
 ) -> str:
+    """The answer text. With agent.yaml `create_files: true` and an `output_files` list, the model also gets the
+    built-in tool create_file, and the files it creates are collected in that list for the caller."""
     tools = allowed_tools(await gateway.list_tools(agent_key, caller), agent.spec.tools)
+    offer_files = agent.spec.create_files and output_files is not None
     table = ToolTable.build(tools)
     skills_by_name = {s.name: s for s in agent.skills}
     on_demand = agent.spec.skills_loading == "on_demand" and bool(agent.skills)
@@ -189,6 +195,8 @@ async def run_agent(
         specs = table.function_specs(visible)
         if on_demand and len(loaded) < len(agent.skills):
             specs.append(_load_skill_spec([s for s in agent.skills if s.name not in loaded]))
+        if offer_files:
+            specs.append(create_file_spec())
         body: dict[str, Any] = {"model": config.model, "messages": messages}
         if specs:
             body["tools"] = specs
@@ -226,6 +234,18 @@ async def run_agent(
                         if fn_name not in visible and _tool_matches(tool, skill.tools):
                             visible.append(fn_name)
                     content = skill.body
+                messages.append({"role": "tool", "tool_call_id": call_id, "content": content})
+                continue
+
+            if fn == CREATE_FILE and offer_files and output_files is not None:
+                try:
+                    file = make_file(arguments, output_files)
+                except FileRejected as exc:
+                    content = f"Error: {exc}"
+                else:
+                    await on_status(f"Creating {file.name}")
+                    add_file(output_files, file)
+                    content = describe(file)
                 messages.append({"role": "tool", "tool_call_id": call_id, "content": content})
                 continue
 

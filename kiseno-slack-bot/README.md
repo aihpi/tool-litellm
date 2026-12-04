@@ -87,7 +87,7 @@ features:
   app_home: {messages_tab_enabled: true, messages_tab_read_only_enabled: false}
 oauth_config:
   scopes:
-    bot: [app_mentions:read, chat:write, files:read, im:history, im:read, im:write, channels:history, groups:history, users:read, users:read.email, reactions:write]
+    bot: [app_mentions:read, chat:write, files:read, files:write, im:history, im:read, im:write, channels:history, groups:history, users:read, users:read.email, reactions:write]
 settings:
   event_subscriptions: {bot_events: [app_mention, message.im, message.channels, message.groups]}
   interactivity: {is_enabled: false}
@@ -145,6 +145,8 @@ Files attached to messages in that conversation are downloaded with the bot toke
 | Everything else | PDF, Office files, archives and so on | Only the note | |
 
 Newer files win when a limit is reached. Deleted files and files shared from another organization get a note too. If Slack answers a download with its sign-in page, the app is missing `files:read`; the bot logs a warning and the file gets the note "could not be downloaded". Images are only useful with a model that can see; `qwen3-8-27b` can.
+
+Files the agent attaches to its answer (A2A file parts with inline bytes, see the runner's `create_file`) are uploaded into the answer's thread after the text, with `files.uploadV2` and the scope `files:write`. The bot uploads only CSV, Markdown and plain text, at most 5 files of 1 MB each, and names any file it could not upload in one short message.
 
 `params.metadata.slack` carries `{team, channel, thread_ts, user}` with Slack IDs. The bot reads `message`, `task`, `status-update` and `artifact-update` events from the SSE stream. LiteLLM sends them in the protocol version configured on the agent, not the version of the request, so agents registered with `protocolVersion: "1.0"` (all of kiseno-agent-runner's) stream A2A 1.0 events (`statusUpdate`, `TASK_STATE_COMPLETED`, no `final` flag); the bot reads both shapes. Status text from working states is shown in italics while the agent works; artifact text, an agent Message or the text of the final status becomes the answer. A failed task, a JSON-RPC error or an HTTP error ends in a one-line message without stack traces; budget and rate-limit messages from LiteLLM are passed on in one line.
 

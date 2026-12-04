@@ -418,6 +418,58 @@ async def test_without_files_the_request_has_one_text_part(bot, slack, fake_lite
     assert len(fake_litellm.stream_requests[0]["params"]["message"]["parts"]) == 1
 
 
+def answer_with_files(*files: tuple[str, str, bytes]) -> httpx.Response:
+    parts = [{"text": "Hier ist die Liste."}]
+    parts += [{"raw": base64.b64encode(data).decode(), "filename": n, "mediaType": m} for n, m, data in files]
+    events = [
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "artifactUpdate": {
+                    "taskId": "t",
+                    "contextId": "c",
+                    "artifact": {"artifactId": "a1", "name": "answer", "parts": parts},
+                }
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"statusUpdate": {"taskId": "t", "contextId": "c", "status": {"state": "TASK_STATE_COMPLETED"}}},
+        },
+    ]
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse(*events))
+
+
+@pytest.mark.asyncio
+async def test_files_from_the_agent_are_uploaded_into_the_thread_after_the_answer(bot, slack, fake_litellm):
+    csv = "\ufeffName,Ort\n".encode()
+    fake_litellm.stream_responses = [answer_with_files(("liste.csv", "text/csv", csv))]
+
+    await bot.on_app_mention(mention(f"<@{BOT_USER}> mach eine Liste"))
+
+    assert slack.called("chat_update")[-1]["text"] == "Hier ist die Liste."
+    assert slack.called("files_upload_v2") == [
+        {"channel": "CWORKFLOWS", "thread_ts": "200.000100", "file": csv, "filename": "liste.csv", "title": "liste.csv"}
+    ]
+    order = [name for name, _ in slack.calls]
+    assert order.index("files_upload_v2") > max(i for i, name in enumerate(order) if name == "chat_update")
+
+
+@pytest.mark.asyncio
+async def test_files_that_cannot_be_uploaded_are_named_once(bot, slack, fake_litellm):
+    slack.fail_uploads = True
+    fake_litellm.stream_responses = [
+        answer_with_files(("liste.csv", "text/csv", b"a,b"), ("tool.exe", "application/octet-stream", b"MZ"))
+    ]
+
+    await bot.on_message(dm("mach eine Liste"))
+
+    assert [u["filename"] for u in slack.called("files_upload_v2")] == ["liste.csv"]
+    assert slack.called("chat_postMessage")[-1]["text"] == ":warning: I couldn't attach liste.csv, tool.exe."
+
+
 @pytest.mark.asyncio
 async def test_events_from_another_workspace_are_dropped(bot, slack, fake_litellm):
     await bot.on_message(dm("hi"), {"team_id": "T0OTHER"})

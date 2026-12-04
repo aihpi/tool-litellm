@@ -11,6 +11,8 @@ mcp_access_groups:
   - my-agent
 skills: []
 skills_loading: all
+# true lets the agent attach CSV, Markdown and text files to its answer.
+create_files: false
 slack:
   default: false
   channels: []

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import base64
+
 import httpx
 import pytest
-from app.a2a import StreamState, build_stream_request, iter_sse_data
+from app.a2a import AnswerFile, StreamState, build_stream_request, iter_sse_data, part_file
 from app.bot import render_final
 from app.litellm_client import LiteLLMClient, LiteLLMError
 from conftest import MINT_KEY, a2a_v1_stream, sse
@@ -266,3 +268,58 @@ async def test_stream_agent_raises_on_http_errors_with_the_litellm_message():
         await collect(client.stream_agent("x", "sk-user", build_stream_request("x", slack={})))
     assert caught.value.status_code == 429
     assert caught.value.detail.startswith("Budget has been exceeded")
+
+
+def b64(data: bytes) -> str:
+    return base64.b64encode(data).decode()
+
+
+def test_file_parts_are_collected_from_both_versions():
+    state = StreamState()
+    csv = "\ufeffa,b\n".encode()
+    state.apply(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "artifactUpdate": {
+                    "taskId": "t",
+                    "contextId": "c",
+                    "artifact": {
+                        "artifactId": "a1",
+                        "name": "answer",
+                        "parts": [
+                            {"text": "Hier ist die Liste."},
+                            {"raw": b64(csv), "filename": "liste.csv", "mediaType": "text/csv"},
+                        ],
+                    },
+                }
+            },
+        }
+    )
+    state.apply(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "kind": "artifact-update",
+                "taskId": "t",
+                "contextId": "c",
+                "artifact": {
+                    "artifactId": "a2",
+                    "parts": [{"kind": "file", "file": {"bytes": b64(b"# P"), "mimeType": "text/markdown", "name": "p.md"}}],
+                },
+            },
+        }
+    )
+
+    assert state.answer == "Hier ist die Liste."
+    assert state.files == [AnswerFile("liste.csv", "text/csv", csv), AnswerFile("p.md", "text/markdown", b"# P")]
+
+
+def test_parts_that_are_not_inline_files_are_skipped():
+    assert part_file({"text": "hi"}) is None
+    assert part_file({"kind": "text", "text": "hi"}) is None
+    assert part_file({"raw": "not base64!", "filename": "x.csv"}) is None
+    assert part_file({"kind": "file", "file": {"uri": "https://example.org/x.csv"}}) is None
+    assert part_file({"raw": b64(b"x")}) == AnswerFile("file", "application/octet-stream", b"x")

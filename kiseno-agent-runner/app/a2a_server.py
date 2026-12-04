@@ -28,6 +28,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.config import Settings
 from app.litellm_client import Caller, LiteLLMGateway
+from app.files import FILE_TYPES, OutputFile
 from app.loop import InputImage, LoopConfig, run_agent
 from app.sync import AgentRuntime, Registry
 
@@ -59,7 +60,7 @@ def agent_card(runtime: AgentRuntime, settings: Settings) -> AgentCard:
         supported_interfaces=[AgentInterface(url=settings.agent_url(spec.name), protocol_binding="JSONRPC", protocol_version="1.0")],
         capabilities=AgentCapabilities(streaming=True),
         default_input_modes=["text/plain", *IMAGE_TYPES],
-        default_output_modes=["text/plain"],
+        default_output_modes=sorted(set(FILE_TYPES.values())) if spec.create_files else ["text/plain"],
         skills=[AgentSkill(id=s.name, name=s.name, description=s.description) for s in runtime.definition.skills],
     )
 
@@ -103,6 +104,7 @@ class RunnerAgentExecutor(AgentExecutor):
         async def on_status(text: str) -> None:
             await updater.update_status(TaskState.TASK_STATE_WORKING, message=updater.new_agent_message([Part(text=text)]))
 
+        files: list[OutputFile] = []
         try:
             async with asyncio.timeout(self.settings.request_timeout_seconds):
                 answer = await run_agent(
@@ -114,6 +116,7 @@ class RunnerAgentExecutor(AgentExecutor):
                     config=config,
                     on_status=on_status,
                     images=input_images(context.message),
+                    output_files=files,
                 )
         except TimeoutError:
             await updater.failed(updater.new_agent_message([Part(text="The agent took too long and was stopped.")]))
@@ -123,7 +126,8 @@ class RunnerAgentExecutor(AgentExecutor):
             await updater.failed(updater.new_agent_message([Part(text=f"The agent failed: {exc}")]))
             return
 
-        await updater.add_artifact([Part(text=answer)], name="answer")
+        file_parts = [Part(raw=f.data, media_type=f.media_type, filename=f.name) for f in files]
+        await updater.add_artifact([Part(text=answer), *file_parts], name="answer")
         await updater.complete()
 
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
