@@ -119,35 +119,41 @@ open(path, "w").write(src)
 print("  applied")
 PY
 
-echo "Replacing login page wordmark with HPI title and logos..."
+# Since upstream #52789 both login cards render <LoginLogo />, so replacing that
+# component's body brands both. Whatever logo upstream puts inside, ours wins;
+# the build only fails if the component itself is renamed or removed.
+echo "Replacing login page logo with HPI title and logos..."
 if grep -q 'AI Model Hub' "$LOGIN_PAGE"; then
   echo "  already applied, skipping"
 else
   python3 - "$LOGIN_PAGE" <<'PY'
+import re
 import sys
 
 path = sys.argv[1]
-old = '<h2 className="text-3xl font-semibold text-foreground">{productNames.liteLLMWithLogo}</h2>'
 new = (
-    '<h2 className="text-3xl font-semibold text-foreground">AI Model Hub</h2>\n'
-    '                <p className="text-sm text-muted-foreground">'
-    'by KI-Servicezentrum Berlin-Brandenburg</p>\n'
-    '                <div className="mt-3 flex items-center justify-center gap-4">\n'
-    '                  <img src="/ui/assets/aisc.png" alt="KI Service Zentrum"'
-    ' className="h-12 w-auto object-contain" />\n'
-    '                  <img src="/ui/assets/BMFTR.png" alt="BMFTR"'
-    ' className="h-16 w-auto object-contain" />\n'
-    '                </div>'
+    "function LoginLogo() {\n"
+    "  return (\n"
+    '    <div className="text-center">\n'
+    '      <h2 className="text-3xl font-semibold text-foreground">AI Model Hub</h2>\n'
+    '      <p className="text-sm text-muted-foreground">by KI-Servicezentrum Berlin-Brandenburg</p>\n'
+    '      <div className="mt-3 flex items-center justify-center gap-4">\n'
+    '        <img src={uiHref("assets/aisc.png")} alt="KI Service Zentrum" className="h-12 w-auto object-contain" />\n'
+    '        <img src={uiHref("assets/BMFTR.png")} alt="BMFTR" className="h-16 w-auto object-contain" />\n'
+    "      </div>\n"
+    "    </div>\n"
+    "  );\n"
+    "}\n"
 )
 src = open(path).read()
-n = src.count(old)
-if n == 0:
+logo = re.compile(r"^function LoginLogo\(\) \{\n.*?^\}\n", re.M | re.S)
+if len(logo.findall(src)) != 1 or "<LoginLogo />" not in src or "uiHref" not in src:
     raise SystemExit(
-        f"ERROR: login wordmark not found in {path}; "
+        f"ERROR: LoginLogo component not found in {path}; "
         "upstream changed the login page, update aihpi/branding/apply.sh"
     )
-open(path, "w").write(src.replace(old, new))
-print(f"  applied to {n} headings")
+open(path, "w").write(logo.sub(lambda _: new, src))
+print(f"  applied to {src.count('<LoginLogo />')} login cards")
 PY
 fi
 
