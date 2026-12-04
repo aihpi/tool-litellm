@@ -56,17 +56,18 @@ for logo in logo.png logo_dark.png; do
     cp "$UI_DIR/public/assets/aisc.png" "litellm/proxy/$logo"
 done
 
-# Both logos live in the full-width top banner (LegalBanner), so hide the
+# Both logos live in the LegalBanner above the header, so hide the
 # sidebar's logo to avoid showing the branding twice. Done in CSS keyed on the
 # aria-label, which has outlived every rewrite of the surrounding markup.
 # Since upstream #50148 the label is the shell.nav.homeLink string, which
-# leftnav hands to the shared SidebarBrand. Chat passes its own label, so its
-# sidebar keeps the logo.
+# LeftNav hands to the shared SidebarBrand (upstream renamed leftnav.tsx to
+# LeftNav.tsx; case matters on the Linux runner even where macOS ignores it).
+# Chat passes its own label, so its sidebar keeps the logo.
 echo "Hiding sidebar logo..."
-if ! grep -qF 'homeLabel={t("shell.nav.homeLink")}' "$UI_DIR/src/components/leftnav.tsx" \
+if ! grep -qF 'homeLabel={t("shell.nav.homeLink")}' "$UI_DIR/src/components/LeftNav.tsx" \
   || ! grep -qF 'aria-label={homeLabel}' "$UI_DIR/src/components/shared/SidebarBrand.tsx" \
   || ! grep -qF '"homeLink": "LiteLLM home"' "$UI_DIR/src/i18n/locales/en.json"; then
-  echo "ERROR: the sidebar home link is no longer labelled \"LiteLLM home\" (leftnav.tsx, shared/SidebarBrand.tsx, en.json); upstream changed it, update aihpi/branding/apply.sh" >&2
+  echo "ERROR: the sidebar home link is no longer labelled \"LiteLLM home\" (LeftNav.tsx, shared/SidebarBrand.tsx, en.json); upstream changed it, update aihpi/branding/apply.sh" >&2
   exit 1
 fi
 HIDE_LOGO_RULE='a[aria-label="LiteLLM home"] { display: none; }'
