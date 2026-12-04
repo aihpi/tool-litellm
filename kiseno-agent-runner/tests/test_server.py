@@ -165,6 +165,31 @@ async def test_the_card_accepts_images():
 
 
 @pytest.mark.asyncio
+async def test_created_files_come_back_as_file_parts_of_the_answer():
+    fake = FakeLiteLLM()
+    fake.chat_script = [
+        tool_reply(("create_file", {"name": "liste.csv", "content": "Name,Ort\nRAG,Potsdam\n"})),
+        text_reply("Hier ist die Liste."),
+    ]
+    app = await started(fake)
+
+    events = await send(app, "Mach mir eine Liste", streaming=True)
+
+    (artifact,) = [e.artifact_update.artifact for e in events if e.HasField("artifact_update")]
+    assert get_artifact_text(artifact) == "Hier ist die Liste."
+    files = [(p.filename, p.media_type, p.raw) for p in artifact.parts if p.raw]
+    assert files == [("liste.csv", "text/csv", "\ufeffName,Ort\nRAG,Potsdam\n".encode())]
+
+
+@pytest.mark.asyncio
+async def test_the_card_lists_file_types_when_the_agent_creates_files():
+    app = await started(FakeLiteLLM())
+    async with http(app) as client:
+        card = (await client.get("/agents/qwen-bot/.well-known/agent-card.json")).json()
+    assert card["defaultOutputModes"] == ["text/csv", "text/markdown", "text/plain"]
+
+
+@pytest.mark.asyncio
 async def test_model_failure_fails_the_task_without_crashing():
     fake = FakeLiteLLM()  # empty chat script -> LiteLLM answers 500
     app = await started(fake)

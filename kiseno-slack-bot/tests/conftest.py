@@ -84,6 +84,7 @@ class FakeSlack:
         self.users[BOT_USER]["profile"]["display_name"] = "Qwen-Bot"
         self.replies: list[dict[str, Any]] = []
         self.history: list[dict[str, Any]] = []
+        self.fail_uploads = False
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self._ts = 1000
 
@@ -118,6 +119,12 @@ class FakeSlack:
     async def conversations_replies(self, **kwargs: Any) -> dict[str, Any]:
         self.calls.append(("conversations_replies", kwargs))
         return {"ok": True, "messages": self.replies, "has_more": False}
+
+    async def files_upload_v2(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(("files_upload_v2", kwargs))
+        if self.fail_uploads:
+            raise RuntimeError("missing_scope")
+        return {"ok": True}
 
     async def conversations_history(self, **kwargs: Any) -> dict[str, Any]:
         self.calls.append(("conversations_history", kwargs))

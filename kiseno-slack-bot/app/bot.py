@@ -5,13 +5,14 @@ from __future__ import annotations
 import contextlib
 import logging
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Any, Literal
 
 import httpx
 
-from app.a2a import StreamState, build_stream_request
+from app.a2a import AnswerFile, StreamState, build_stream_request
 from app.agents import AgentSpec, AgentStore
 from app.files import Attachments, Fetcher, Image, collect, message_files
 from app.identity import Grant, IdentityService, Refusal, SlackWorkspace
@@ -39,6 +40,10 @@ SEEN_EVENTS = 2_000
 ACCEPTED_SUBTYPES = frozenset({None, "file_share", "thread_broadcast"})
 WORKING_REACTION = "eyes"
 PLACEHOLDER = ":hourglass_flowing_sand: _Thinking…_"
+# Files the agent may attach to its answer; the runner makes only these, the bot checks again.
+UPLOAD_TYPES = frozenset({"text/csv", "text/markdown", "text/plain"})
+MAX_UPLOADS = 5
+MAX_UPLOAD_BYTES = 1_000_000
 GENERIC_ERROR = ":warning: Something went wrong on my side. Please try again in a moment."
 
 
@@ -264,9 +269,10 @@ class SlackBot:
             thread_ts=reply.thread_ts,
             min_interval=self.update_interval,
         )
+        files: list[AnswerFile] = []
         try:
             prompt = await self.build_prompt(event, reply, exclude={placeholder})
-            final = await self._run_agent(agent, grant, prompt, reply, message)
+            final, files = await self._run_agent(agent, grant, prompt, reply, message)
         except Exception as exc:
             if isinstance(exc, (LiteLLMError, httpx.HTTPError, Refusal)):
                 logger.warning("Agent call for %s failed: %s", agent.name, exc)
@@ -274,6 +280,7 @@ class SlackBot:
                 logger.exception("Agent call for %s failed", agent.name)
             final = error_text(exc)
         await message.finish(final)
+        await self._upload(reply, files)
         await self._react("reactions_remove", reply)
 
     async def _run_agent(
@@ -283,7 +290,8 @@ class SlackBot:
         prompt: Prompt,
         reply: Reply,
         message: ThrottledMessage,
-    ) -> str:
+    ) -> tuple[str, list[AnswerFile]]:
+        """The final text, and the files the agent attached unless it failed."""
         request = build_stream_request(
             prompt.text,
             images=prompt.images,
@@ -311,7 +319,7 @@ class SlackBot:
                     grant = await self.identity.authorize(reply.user, agent)
                     continue
                 raise
-            return render_final(state)
+            return render_final(state), [] if state.error else state.files
         raise AssertionError("unreachable")
 
     async def build_prompt(self, event: Mapping[str, Any], reply: Reply, *, exclude: set[str]) -> Prompt:
@@ -403,6 +411,26 @@ class SlackBot:
             logger.warning("chat.postMessage failed in %s: %s", channel, exc)
             return None
         return response.get("ts")
+
+    async def _upload(self, reply: Reply, files: Sequence[AnswerFile]) -> None:
+        """Upload the agent's files into the answer's thread; one short note names any that could not go up."""
+        failed: list[str] = []
+        for index, file in enumerate(files):
+            name = PurePosixPath(file.name.replace("\\", "/")).name or "file"
+            media_type = file.media_type.split(";")[0].strip().lower()
+            if index >= MAX_UPLOADS or media_type not in UPLOAD_TYPES or len(file.data) > MAX_UPLOAD_BYTES:
+                logger.warning("Not uploading a %s file of %d bytes in %s", media_type, len(file.data), reply.channel)
+                failed.append(name)
+                continue
+            try:
+                await self.client.files_upload_v2(
+                    channel=reply.channel, thread_ts=reply.thread_ts, file=file.data, filename=name, title=name
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("files.uploadV2 failed in %s: %s", reply.channel, exc)
+                failed.append(name)
+        if failed:
+            await self._post(reply.channel, reply.thread_ts, f":warning: I couldn't attach {', '.join(failed)}.")
 
     async def _refuse(self, reply: Reply, text: str) -> None:
         if reply.channel_type == "im":

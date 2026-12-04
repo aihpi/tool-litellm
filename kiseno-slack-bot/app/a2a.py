@@ -14,6 +14,7 @@ request used. So the events arrive in either shape:
 from __future__ import annotations
 
 import base64
+import binascii
 import uuid
 from collections.abc import AsyncIterable, AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -120,6 +121,43 @@ def parts_text(parts: Any) -> str:
     return "".join(texts)
 
 
+@dataclass(frozen=True)
+class AnswerFile:
+    """A file the agent attached to its answer."""
+
+    name: str
+    media_type: str
+    data: bytes
+
+
+def part_file(part: Any) -> AnswerFile | None:
+    """A file part with inline bytes, from v0.3 (``kind: file``) or v1.0 (``raw``, ``mediaType``, ``filename``)."""
+    if not isinstance(part, Mapping):
+        return None
+    if part.get("kind") == "file" and isinstance(part.get("file"), Mapping):
+        body = part["file"]
+        name, media_type, encoded = body.get("name"), body.get("mimeType"), body.get("bytes")
+    else:
+        name, media_type, encoded = part.get("filename"), part.get("mediaType"), part.get("raw")
+    if not isinstance(encoded, str):
+        return None
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    return AnswerFile(
+        name=name if isinstance(name, str) and name else "file",
+        media_type=media_type if isinstance(media_type, str) and media_type else "application/octet-stream",
+        data=data,
+    )
+
+
+def parts_files(parts: Any) -> list[AnswerFile]:
+    if not isinstance(parts, list):
+        return []
+    return [f for f in (part_file(p) for p in parts) if f is not None]
+
+
 def _message_text(message: Any) -> str:
     return parts_text(message.get("parts")) if isinstance(message, Mapping) else ""
 
@@ -131,11 +169,16 @@ class StreamState:
     state: str | None = None
     status: str | None = None
     artifacts: dict[str, str] = field(default_factory=dict)
+    artifact_files: dict[str, list[AnswerFile]] = field(default_factory=dict)
     message: str | None = None
     final_status: str | None = None
     error: str | None = None
     done: bool = False
     events: int = 0
+
+    @property
+    def files(self) -> list[AnswerFile]:
+        return [f for files in self.artifact_files.values() for f in files]
 
     @property
     def answer(self) -> str | None:
@@ -172,10 +215,13 @@ class StreamState:
             return
         artifact_id = str(artifact.get("artifactId") or artifact.get("artifact_id") or len(self.artifacts))
         text = parts_text(artifact.get("parts"))
+        files = parts_files(artifact.get("parts"))
         if append and artifact_id in self.artifacts:
             self.artifacts[artifact_id] += text
+            self.artifact_files.setdefault(artifact_id, []).extend(files)
         else:
             self.artifacts[artifact_id] = text
+            self.artifact_files[artifact_id] = files
 
     def _apply_status(self, status: Any, *, final: bool) -> None:
         if not isinstance(status, Mapping):

@@ -16,6 +16,10 @@ Every model and tool call runs with the agent's own key and echoes the caller's 
 
 A request can carry images as A2A file parts with inline bytes: PNG, JPEG, GIF or WebP, at most 4. The runner adds them to the user turn after the text, each as a text part `Image <name>:` followed by an OpenAI `image_url` part with a data URL, so the agent's model must be able to see; `qwen3-8-27b` can. Other file parts are left out. The Slack bot puts text files into the prompt text itself.
 
+## Files
+
+An agent with `create_files: true` in its `agent.yaml` also gets the built-in tool `create_file(name, content)`. The model writes the whole content itself: CSV, Markdown or plain text (`.csv`, `.md`, `.txt`), at most 5 files of 1 MB each per answer. The runner keeps only the last part of the name and replaces unusual characters, gives CSV files a UTF-8 byte order mark so Excel reads umlauts, and replaces a file when the model creates one with the same name again. The files never go through LiteLLM while the agent works: the runner returns them as A2A file parts in the answer artifact, next to the text, and the Slack bot uploads them. Large exact exports are better built by a dedicated tool than written by the model.
+
 ## What the sync does
 
 Every `SYNC_INTERVAL_SECONDS` the runner loads the catalog and reconciles LiteLLM:

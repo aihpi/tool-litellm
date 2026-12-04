@@ -49,6 +49,12 @@
       "title": "Apiversion",
       "type": "string"
     },
+    "create_files": {
+      "default": false,
+      "description": "Offer the built-in tool create_file: the agent may attach CSV, Markdown and text files to its answer.",
+      "title": "Create Files",
+      "type": "boolean"
+    },
     "description": {
       "maxLength": 500,
       "minLength": 1,

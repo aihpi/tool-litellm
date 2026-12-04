@@ -13,6 +13,8 @@ skills:
   - meeting-summary
   - calendar-lookup
 skills_loading: all
+# The agent may attach CSV, Markdown and text files to its answer; the Slack bot uploads them.
+create_files: true
 slack:
   default: true
   channels: []

@@ -64,6 +64,10 @@ class AgentSpec(BaseModel):
         default=None,
         description="Optional allowlist of MCP tool names as LiteLLM lists them; shell-style wildcards allowed.",
     )
+    create_files: bool = Field(
+        default=False,
+        description="Offer the built-in tool create_file: the agent may attach CSV, Markdown and text files to its answer.",
+    )
     slack: SlackSpec | None = None
 
     @field_validator("skills", "teams")
