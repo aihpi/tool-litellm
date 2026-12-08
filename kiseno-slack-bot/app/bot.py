@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import logging
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any, Literal
@@ -14,6 +14,7 @@ import httpx
 
 from app.a2a import AnswerFile, StreamState, build_stream_request
 from app.agents import AgentSpec, AgentStore
+from app.audio import Transcriber
 from app.files import Attachments, Fetcher, Image, collect, message_files
 from app.identity import Grant, IdentityService, Refusal, SlackWorkspace
 from app.litellm_client import LiteLLMClient, LiteLLMError
@@ -45,6 +46,8 @@ UPLOAD_TYPES = frozenset({"text/csv", "text/markdown", "text/plain"})
 MAX_UPLOADS = 5
 MAX_UPLOAD_BYTES = 1_000_000
 GENERIC_ERROR = ":warning: Something went wrong on my side. Please try again in a moment."
+# Recording someone's private spoken words without consent is an offence (section 201 StGB).
+CONSENT_NOTE = "_I transcribed {names} with Whisper. Please share recordings only when everyone in them agreed._"
 
 
 def route(store: AgentStore, *, kind: EventKind, channel: str, channel_type: str | None) -> AgentSpec | None:
@@ -146,6 +149,12 @@ class Reply:
 class Prompt:
     text: str
     images: list[Image]
+    transcribed: tuple[str, ...] = ()
+    """Recordings this request transcribed; those from the cache are not listed."""
+
+
+def transcribing(name: str) -> str:
+    return f":hourglass_flowing_sand: _Transcribing {name}…_"
 
 
 class SlackBot:
@@ -161,9 +170,11 @@ class SlackBot:
         bot_name: str = "Qwen-Bot",
         update_interval: float = 1.5,
         files: Fetcher | None = None,
+        transcriber: Transcriber | None = None,
     ):
         self.client = client
         self.files = files
+        self.transcriber = transcriber
         self.store = store
         self.identity = identity
         self.litellm = litellm
@@ -270,8 +281,11 @@ class SlackBot:
             min_interval=self.update_interval,
         )
         files: list[AnswerFile] = []
+        prompt: Prompt | None = None
         try:
-            prompt = await self.build_prompt(event, reply, exclude={placeholder})
+            prompt = await self.build_prompt(
+                event, reply, exclude={placeholder}, key=grant.key, status=lambda name: message.set(transcribing(name))
+            )
             final, files = await self._run_agent(agent, grant, prompt, reply, message)
         except Exception as exc:
             if isinstance(exc, (LiteLLMError, httpx.HTTPError, Refusal)):
@@ -279,6 +293,8 @@ class SlackBot:
             else:
                 logger.exception("Agent call for %s failed", agent.name)
             final = error_text(exc)
+        if prompt is not None and prompt.transcribed:
+            final = f"{final}\n\n{CONSENT_NOTE.format(names=', '.join(prompt.transcribed))}"
         await message.finish(final)
         await self._upload(reply, files)
         await self._react("reactions_remove", reply)
@@ -322,10 +338,19 @@ class SlackBot:
             return render_final(state), [] if state.error else state.files
         raise AssertionError("unreachable")
 
-    async def build_prompt(self, event: Mapping[str, Any], reply: Reply, *, exclude: set[str]) -> Prompt:
+    async def build_prompt(
+        self,
+        event: Mapping[str, Any],
+        reply: Reply,
+        *,
+        exclude: set[str],
+        key: str | None = None,
+        status: Callable[[str], None] | None = None,
+    ) -> Prompt:
         """The conversation as ``<display name>: <text>`` lines, the current request last.
 
-        Text files of the conversation come before it; images go along as separate parts.
+        Text files and transcripts of the conversation come before it; images go along as separate parts.
+        Recordings are transcribed with the writer's ``key``; ``status`` gets each recording's name first.
         """
         if reply.thread_ts is not None:
             messages = await self._thread_messages(reply.channel, reply.thread_ts)
@@ -349,14 +374,19 @@ class SlackBot:
                 current["files"] = stored["files"]
         names = await self._names(earlier + [current])
         newest_first = [(m, self._speaker(m, names)) for m in reversed([*earlier, current])]
-        attachments = await collect(newest_first, self.files)
+        audio = self.transcriber.reader(key, status) if self.transcriber is not None and key else None
+        attachments = await collect(newest_first, self.files, audio)
         lines = [self._line(m, names, attachments) for m in earlier]
         last = self._line(current, names, attachments)
         while lines and sum(len(line) + 1 for line in lines) + len(last) > MAX_PROMPT_CHARS:
             lines.pop(0)
         conversation = "\n".join([*lines, last])
         files = attachments.text_block()
-        return Prompt(text=f"{files}\n\n{conversation}" if files else conversation, images=attachments.images)
+        return Prompt(
+            text=f"{files}\n\n{conversation}" if files else conversation,
+            images=attachments.images,
+            transcribed=tuple(audio.transcribed) if audio is not None else (),
+        )
 
     def _line(self, message: Mapping[str, Any], names: dict[str, str], attachments: Attachments) -> str:
         text = slack_to_plain(message.get("text") or "", names)

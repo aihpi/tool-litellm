@@ -6,7 +6,8 @@ Every Slack message runs as the writer's own LiteLLM user. The steps:
    organizations. On Enterprise Grid every workspace of the bot's organization counts.
 2. Profile email -> ``/user/list?user_email=`` -> exactly one case-insensitive exact match.
 3. Membership in the bot's LiteLLM team (``LITELLM_TEAM_ID``) and in one of the agent's ``teams``.
-4. A per-user key for the agents the user may use, cached until an hour before it expires.
+4. A per-user key for the agents the user may use, cached until an hour before it expires. Its routes are
+   the agent routes and, with transcription on, ``/v1/audio/transcriptions``.
 """
 
 from __future__ import annotations
@@ -14,13 +15,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 from app.agents import AgentSpec, AgentStore
-from app.litellm_client import LiteLLMClient
+from app.litellm_client import AGENT_ROUTES, LiteLLMClient
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +149,7 @@ class IdentityService:
         portal_url: str | None = None,
         access_help: str | None = None,
         key_cache: KeyCache | None = None,
+        key_routes: Sequence[str] = AGENT_ROUTES,
         monotonic: Callable[[], float] = time.monotonic,
     ):
         self.slack = slack
@@ -158,6 +160,7 @@ class IdentityService:
         self.portal_url = portal_url
         self.access_help = access_help
         self.keys = key_cache or KeyCache()
+        self.key_routes = tuple(key_routes)
         self.monotonic = monotonic
         self._slack_users: dict[str, tuple[float, dict[str, Any]]] = {}
         self._teams: dict[str, tuple[float, frozenset[str]]] = {}
@@ -308,6 +311,7 @@ class IdentityService:
                 agent_ids=sorted(agent_ids),
                 slack_user_id=slack_user_id,
                 duration=KEY_DURATION,
+                routes=self.key_routes,
             )
             key = response.get("key")
             if not isinstance(key, str) or not key:

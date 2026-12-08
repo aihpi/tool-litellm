@@ -6,7 +6,7 @@ import httpx
 import pytest
 from app.agents import AgentSpec, AgentStore, SlackSettings
 from app.identity import KeyCache, Refusal, exact_email_matches, parse_expiry
-from app.litellm_client import LiteLLMClient
+from app.litellm_client import AGENT_ROUTES, TRANSCRIPTION_ROUTE, LiteLLMClient
 from conftest import INTERNAL_TEAM, MINT_KEY, Clock, member, qwen_bot
 
 
@@ -127,6 +127,15 @@ async def test_mints_a_key_for_exactly_the_agents_the_user_may_use(fake_litellm,
             "metadata": {"managed_by": "kiseno-slack-bot", "slack_user_id": "U1"},
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_with_transcription_the_key_may_also_call_whisper(fake_litellm, make_identity):
+    identity = make_identity(key_routes=[*AGENT_ROUTES, TRANSCRIPTION_ROUTE])
+
+    await identity.authorize("U1", qwen_bot())
+
+    assert fake_litellm.keys_minted[0]["allowed_routes"] == ["agent_inference_routes", "/v1/audio/transcriptions"]
 
 
 @pytest.mark.asyncio
