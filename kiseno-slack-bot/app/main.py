@@ -11,11 +11,12 @@ from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_bolt.async_app import AsyncApp
 
 from app.agents import AgentStore, KubernetesConfigMapSource, poll_agents_forever, refresh_agents
+from app.audio import Transcriber
 from app.bot import SlackBot
 from app.config import Settings, get_settings
 from app.files import SlackFileFetcher
 from app.identity import IdentityService, workspace_from_auth
-from app.litellm_client import LiteLLMClient
+from app.litellm_client import AGENT_ROUTES, TRANSCRIPTION_ROUTE, LiteLLMClient
 
 logger = logging.getLogger("kiseno_slack_bot")
 
@@ -68,6 +69,13 @@ async def run(settings: Settings) -> None:
     logger.info("Loaded agents: %s", [a.name for a in store.all()] or "none")
 
     litellm = LiteLLMClient(settings.normalized_litellm_base_url, settings.litellm_mint_key.get_secret_value())
+    files = SlackFileFetcher(settings.slack_bot_token.get_secret_value())
+    transcriber = None
+    key_routes = list(AGENT_ROUTES)
+    if settings.transcription_model:
+        transcriber = Transcriber(litellm=litellm, model=settings.transcription_model, files=files)
+        key_routes.append(TRANSCRIPTION_ROUTE)
+        logger.info("Audio and video files are transcribed with %s", settings.transcription_model)
     identity = IdentityService(
         slack=app.client,
         litellm=litellm,
@@ -76,6 +84,7 @@ async def run(settings: Settings) -> None:
         litellm_team_id=settings.litellm_team_id,
         portal_url=settings.llm_portal_url,
         access_help=settings.access_help_text,
+        key_routes=key_routes,
     )
     bot_name = await identity.display_name(bot_user_id) if bot_user_id else "Qwen-Bot"
     bot = SlackBot(
@@ -86,7 +95,8 @@ async def run(settings: Settings) -> None:
         workspace=workspace,
         bot_user_id=bot_user_id,
         bot_name=bot_name,
-        files=SlackFileFetcher(settings.slack_bot_token.get_secret_value()),
+        files=files,
+        transcriber=transcriber,
     )
 
     @app.event("app_mention")

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 
 import httpx
 import pytest
 from app.agents import AgentSpec, AgentStore, SlackSettings
-from app.bot import PLACEHOLDER, SlackBot, is_ignored, route
+from app.audio import Transcriber
+from app.bot import CONSENT_NOTE, PLACEHOLDER, SlackBot, is_ignored, route
 from app.files import Download
 from app.identity import SlackWorkspace
 from conftest import BOT_USER, TEAM, FakeFetcher, a2a_v1_stream, member, qwen_bot, slack_file, sse
@@ -498,3 +500,39 @@ async def test_refusals_log_a_reason_code_but_not_the_email(bot, fake_litellm, c
         await bot.on_message(dm("hi"))
     assert "no_litellm_user" in caplog.text
     assert "u1@hpi.de" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_recording_in_a_dm_is_transcribed_once_with_a_consent_note(bot, slack, fake_litellm, litellm_client):
+    memo = slack_file("F9", "memo.m4a", "audio/mp4", size=4)
+
+    class SlowFetcher(FakeFetcher):
+        async def save(self, url, dest, *, max_bytes):
+            await asyncio.sleep(0)  # Real downloads take a while; the status edit gets its turn.
+            return await super().save(url, dest, max_bytes=max_bytes)
+
+    fetcher = SlowFetcher({memo["url_private_download"]: Download(b"m4a!", "audio/mp4", True)})
+    bot.files = fetcher
+    bot.transcriber = Transcriber(litellm=litellm_client, model="whisper-large-v3", files=fetcher)
+    slack.history = [{"user": "U1", "text": "Protokoll bitte", "ts": "100.000200", "files": [memo]}]
+
+    await bot.on_message(dm("Protokoll bitte", files=[memo]))
+
+    [transcription] = fake_litellm.transcriptions
+    assert transcription.headers["authorization"] == "Bearer sk-user-key-1"
+    assert fake_litellm.stream_requests[0]["params"]["message"]["parts"][0]["text"] == (
+        "[Transcript of memo.m4a, attached by Name U1. Whisper wrote it without speaker names and may have misheard words.]\n"
+        "Wir beginnen mit dem Workshop.\n[End of the transcript of memo.m4a]\n\n"
+        "Name U1: Protokoll bitte [audio memo.m4a: transcribed, the transcript is shown before the conversation]"
+    )
+    updates = [c["text"] for c in slack.called("chat_update")]
+    assert ":hourglass_flowing_sand: _Transcribing memo.m4a…_" in updates
+    assert updates[-1] == "Hi!\n\n" + CONSENT_NOTE.format(names="memo.m4a")
+
+    # A follow-up in the same DM reuses the transcript and does not repeat the note.
+    slack.history.append({"user": "U1", "text": "Und kürzer?", "ts": "101.000200"})
+    await bot.on_message(dm("Und kürzer?", ts="101.000200"))
+
+    assert len(fake_litellm.transcriptions) == 1
+    assert "Wir beginnen mit dem Workshop." in fake_litellm.stream_requests[1]["params"]["message"]["parts"][0]["text"]
+    assert slack.called("chat_update")[-1]["text"] == "Hi!"

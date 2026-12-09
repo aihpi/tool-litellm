@@ -1,10 +1,10 @@
-"""Calls to LiteLLM: admin lookups with the minting key, agent calls with a per-user key."""
+"""Calls to LiteLLM: admin lookups with the minting key, agent and transcription calls with a per-user key."""
 
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncGenerator
-from typing import Any
+from collections.abc import AsyncGenerator, Sequence
+from typing import Any, BinaryIO
 from urllib.parse import quote
 
 import httpx
@@ -16,7 +16,11 @@ MAX_USER_PAGES = 10
 # The agent may go quiet for minutes while a tool runs; LiteLLM only sends
 # keepalives when an operator enables them.
 STREAM_TIMEOUT = httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0)
+# Whisper answers only after it has transcribed the whole recording, so long recordings need a long read timeout.
+TRANSCRIPTION_TIMEOUT = httpx.Timeout(connect=10.0, read=900.0, write=120.0, pool=10.0)
 CHANGED_BY = "kiseno-slack-bot"
+AGENT_ROUTES = ("agent_inference_routes",)
+TRANSCRIPTION_ROUTE = "/v1/audio/transcriptions"
 
 
 class LiteLLMError(Exception):
@@ -122,11 +126,12 @@ class LiteLLMClient:
         agent_ids: list[str],
         slack_user_id: str,
         duration: str,
+        routes: Sequence[str] = AGENT_ROUTES,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "user_id": user_id,
             "duration": duration,
-            "allowed_routes": ["agent_inference_routes"],
+            "allowed_routes": list(routes),
             "object_permission": {"agents": agent_ids},
             "metadata": {"managed_by": CHANGED_BY, "slack_user_id": slack_user_id},
         }
@@ -166,3 +171,23 @@ class LiteLLMClient:
                     continue
                 if isinstance(payload, dict):
                     yield payload
+
+    async def transcribe(self, user_key: str, *, model: str, file: BinaryIO, filename: str, content_type: str) -> str:
+        """POST a recording to ``/v1/audio/transcriptions`` and return the text Whisper heard."""
+        response = await self._agents.post(
+            TRANSCRIPTION_ROUTE,
+            data={"model": model, "response_format": "json"},
+            files={"file": (filename, file, content_type or "application/octet-stream")},
+            headers={"Authorization": f"Bearer {user_key}"},
+            timeout=TRANSCRIPTION_TIMEOUT,
+        )
+        if response.is_error:
+            raise LiteLLMError(response.status_code, _extract_detail(response))
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise LiteLLMError(response.status_code, "unexpected response body") from exc
+        text = payload.get("text") if isinstance(payload, dict) else None
+        if not isinstance(text, str):
+            raise LiteLLMError(response.status_code, "the response has no text")
+        return text.strip()

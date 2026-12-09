@@ -18,6 +18,9 @@ class Settings(BaseSettings):
     litellm_mint_key: SecretStr = Field(alias="LITELLM_MINT_KEY")
     litellm_team_id: str | None = Field(default=None, alias="LITELLM_TEAM_ID")
 
+    # LiteLLM model that transcribes audio and video files, for example whisper-large-v3; unset leaves them unread.
+    transcription_model: str | None = Field(default=None, alias="TRANSCRIPTION_MODEL")
+
     agents_namespace: str = Field(default="kiseno-agents", alias="AGENTS_NAMESPACE")
     agents_poll_seconds: float = Field(default=60.0, alias="AGENTS_POLL_SECONDS")
 

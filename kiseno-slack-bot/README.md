@@ -30,6 +30,7 @@ Slack ──(Socket Mode, outbound)── kiseno-slack-bot ──► litellm-ser
 | `AGENTS_POLL_SECONDS` | no | `60` | How often the bot re-reads the agent ConfigMaps. |
 | `LLM_PORTAL_URL` | no | | Shown in the "log in once at the LLM portal" reply and, unless `ACCESS_HELP_TEXT` is set, in the reply to people without access. |
 | `ACCESS_HELP_TEXT` | no | | The one-line reply to LiteLLM users outside the bot's team or the agent's teams, for example whom to ask for access. |
+| `TRANSCRIPTION_MODEL` | no | | LiteLLM model that transcribes audio and video files, for example `whisper-large-v3`. Unset, recordings only get a note that they cannot be read. See "Recordings". |
 | `LOG_LEVEL` | no | `INFO` | Python log level. |
 
 The bot never logs tokens or keys. A log filter also replaces anything that looks like `sk-…`, `xoxb-…` or `xapp-…` with `[REDACTED]`, and the `httpx` logger stays at WARNING because `/user/list` URLs carry email addresses.
@@ -128,7 +129,7 @@ The bot ignores messages from bots (including itself), edits, deletions, joins a
 1. `users.info` refuses bots, guests (`is_restricted`, `is_ultra_restricted`), Slack Connect users (`is_stranger`) and deactivated users. On Enterprise Grid it accepts users whose `enterprise_user.enterprise_id` is the bot's organization, so colleagues from sibling workspaces of the same organization get answers; without Grid the user's `team_id` must be the bot's workspace. Events whose envelope names another organization or workspace are dropped, but the envelope is never taken as proof of who wrote a message, since Slack Connect users arrive in the same envelope.
 2. The profile email goes to `GET /user/list?user_email=…`. LiteLLM matches partially, so the bot keeps only a case-insensitive exact match. With no match the writer is asked to log in once at the LLM portal; with several matches the bot refuses and asks for an admin.
 3. The LiteLLM user must be in `members_with_roles` of the bot's team (`LITELLM_TEAM_ID`) and of one of the agent's `teams` (`GET /team/info`, cached for 60 seconds). Everyone else gets the one-liner from `ACCESS_HELP_TEXT`, or a default that points to `LLM_PORTAL_URL`.
-4. The bot mints a key with `POST /key/generate`: `user_id`, `duration: "24h"`, `allowed_routes: ["agent_inference_routes"]`, `object_permission.agents` set to the ids of every agent the user may use, `team_id` set to `LITELLM_TEAM_ID` when it is set, and `metadata: {managed_by: kiseno-slack-bot, slack_user_id}`. With the team on the key, the team's budget, model access and MCP grants apply, and spend shows under the team. LiteLLM intersects the key's agent grants with the team's, so the team must either leave agents unrestricted or include the bot's agents. The key stays in memory and is reused until one hour before it expires, or until the set of agents changes. If LiteLLM rejects a cached key with 401, the bot mints a new one and retries once.
+4. The bot mints a key with `POST /key/generate`: `user_id`, `duration: "24h"`, `allowed_routes: ["agent_inference_routes"]` (plus `/v1/audio/transcriptions` when `TRANSCRIPTION_MODEL` is set), `object_permission.agents` set to the ids of every agent the user may use, `team_id` set to `LITELLM_TEAM_ID` when it is set, and `metadata: {managed_by: kiseno-slack-bot, slack_user_id}`. With the team on the key, the team's budget, model access and MCP grants apply, and spend shows under the team. LiteLLM intersects the key's agent grants with the team's, so the team must either leave agents unrestricted or include the bot's agents. The key stays in memory and is reused until one hour before it expires, or until the set of agents changes. If LiteLLM rejects a cached key with 401, the bot mints a new one and retries once.
 
 Refusals in channels are ephemeral, so only the writer sees them. Keys from before a restart are not deleted; they expire after 24 hours.
 
@@ -142,9 +143,22 @@ Files attached to messages in that conversation are downloaded with the bot toke
 | --- | --- | --- | --- |
 | Images | PNG, JPEG, GIF, WebP; other image types and larger images as Slack's thumbnail (up to 1024 px) | A FilePart each; the runner passes them to the model as images | 4 newest images, 5 MB each, 10 MB together |
 | Text files | `text/*` (plain text, CSV, Markdown, code), JSON, YAML, XML | The text, before the conversation, between `[File name, attached by person]` and `[End of name]` | 30,000 characters each, 60,000 together; longer files are cut and marked |
+| Recordings | `audio/*`; MP4, QuickTime, WebM and Matroska video | A Whisper transcript, before the conversation, between `[Transcript of name, attached by person. …]` and `[End of the transcript of name]` | Only with `TRANSCRIPTION_MODEL`; 3 newest recordings, 100 MB each, 120,000 characters each and 150,000 together |
 | Everything else | PDF, Office files, archives and so on | Only the note | |
 
 Newer files win when a limit is reached. Deleted files and files shared from another organization get a note too. If Slack answers a download with its sign-in page, the app is missing `files:read`; the bot logs a warning and the file gets the note "could not be downloaded". Images are only useful with a model that can see; `qwen3-8-27b` can.
+
+### Recordings
+
+With `TRANSCRIPTION_MODEL` set, the bot transcribes audio files and the sound of video files before the agent runs, so the agent can summarize a voice message or write a protocol of a recorded meeting. The placeholder shows "Transcribing name…" meanwhile. The bot streams the recording from Slack into a temporary file and posts it from there to `POST {LITELLM_BASE_URL}/v1/audio/transcriptions` with the writer's own key, so the cost of the transcription shows under the writer and a recording never sits in the pod's memory. Whisper detects the language itself. The transcript has no speaker names, and the agent is told so.
+
+The limit of 100 MB comes from `VLLM_MAX_AUDIO_CLIP_FILESIZE_MB` on the Whisper deployment. The bot checks Slack's file size before it downloads anything; a larger file gets a note that asks for an MP3 or M4A file, of which an hour of speech at 32 kbit/s takes about 15 MB. vLLM reads WAV, FLAC, MP3 and Ogg with soundfile and M4A, MP4 and WebM with PyAV, and splits long recordings itself into pieces of at most 30 seconds, cut at quiet moments.
+
+Transcripts stay in memory by Slack file ID (the newest 64), so later messages in the same thread reuse them; a restart forgets them. Two messages that need the same recording at once share one transcription. A file Whisper cannot read is remembered as unreadable; a refusal for budget or model access, a timeout or a server error is not, so the next message tries again. When a message had a recording transcribed, the answer ends with a note that recordings may be shared only when everyone in them agreed (section 201 StGB); answers that reuse a transcript leave the note out.
+
+For transcription to work, LiteLLM must let the writer's key call the model: the bot's team (`LITELLM_TEAM_ID`) needs access to the `TRANSCRIPTION_MODEL` model. Otherwise the note on the recording says that a LiteLLM admin can give the team access. Keys minted before `TRANSCRIPTION_MODEL` was set lack the route; the bot keeps keys in memory only, so the restart that sets the variable also replaces them.
+
+### Files in the answer
 
 Files the agent attaches to its answer (A2A file parts with inline bytes, see the runner's `create_file`) are uploaded into the answer's thread after the text, with `files.uploadV2` and the scope `files:write`. The bot uploads only CSV, Markdown and plain text, at most 5 files of 1 MB each, and names any file it could not upload in one short message.
 
@@ -170,7 +184,7 @@ python3.11 -m venv .venv
 
 From the repository root, `pytest kiseno-slack-bot/tests` runs the same suite; `kiseno-slack-bot/pytest.ini` keeps it independent of the LiteLLM test configuration. Slack is replaced by a fake client and LiteLLM and the Kubernetes API by `httpx.MockTransport`, so the tests need no network.
 
-The code lives in `app/`: `agents.py` (ConfigMaps and the agent store), `identity.py` (the checks and the key cache), `litellm_client.py`, `a2a.py` (request and stream events), `bot.py` (routing and the reply), `responder.py` (the throttled message edit), `slack_format.py` and `main.py`.
+The code lives in `app/`: `agents.py` (ConfigMaps and the agent store), `identity.py` (the checks and the key cache), `litellm_client.py`, `a2a.py` (request and stream events), `files.py` (files in the conversation), `audio.py` (transcription and its cache), `bot.py` (routing and the reply), `responder.py` (the throttled message edit), `slack_format.py` and `main.py`.
 
 ## Container image
 

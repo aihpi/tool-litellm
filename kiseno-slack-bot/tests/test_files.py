@@ -4,8 +4,10 @@ import httpx
 import pytest
 from app.files import (
     MAX_IMAGES,
+    MAX_RECORDINGS,
     Download,
     FileFetchError,
+    Heard,
     Image,
     SlackFileFetcher,
     collect,
@@ -154,3 +156,70 @@ async def test_the_fetcher_sends_the_token_to_slack_only_and_stops_at_the_limit(
         with pytest.raises(FileFetchError):
             await fetcher.fetch(bad, max_bytes=10)
     assert len(seen) == 3
+
+
+class FakeAudio:
+    """An AudioReader that answers from a dict by file id and records what it was asked."""
+
+    def __init__(self, results: dict[str, Heard | str]):
+        self.results = results
+        self.asked: list[str] = []
+
+    async def read(self, f, name, mime_type):
+        self.asked.append(f["id"])
+        return self.results[f["id"]]
+
+
+@pytest.mark.asyncio
+async def test_recordings_become_transcripts_before_the_conversation():
+    memo = slack_file("F1", "memo.m4a", "audio/mp4")
+    call = slack_file("F2", "call.mp4", "video/mp4")
+    broken = slack_file("F3", "broken.ogg", "audio/ogg")
+    reader = FakeAudio(
+        {"F1": Heard("Hallo zusammen.", False), "F2": Heard("Agenda", True), "F3": "Whisper could not read this file"}
+    )
+
+    result = await collect([({"files": [memo, call]}, "Felix"), ({"files": [broken]}, "Hanno")], FakeFetcher(), reader)
+
+    assert result.notes == {
+        "F1": "[audio memo.m4a: transcribed, the transcript is shown before the conversation]",
+        "F2": "[video call.mp4: transcribed, the transcript is shown before the conversation]",
+        "F3": "[audio broken.ogg: Whisper could not read this file]",
+    }
+    assert result.text_block() == (
+        "[Transcript of call.mp4, attached by Felix. Whisper wrote it without speaker names and may have misheard words.]\n"
+        "Agenda\n[The recording goes on; only the start of its transcript is shown.]\n[End of the transcript of call.mp4]\n\n"
+        "[Transcript of memo.m4a, attached by Felix. Whisper wrote it without speaker names and may have misheard words.]\n"
+        "Hallo zusammen.\n[End of the transcript of memo.m4a]"
+    )
+
+
+@pytest.mark.asyncio
+async def test_only_the_newest_recordings_are_transcribed_within_the_budget(monkeypatch):
+    monkeypatch.setattr("app.files.MAX_TRANSCRIPT_TOTAL_CHARS", 12)
+    files = [slack_file(f"F{i}", f"m{i}.mp3", "audio/mpeg") for i in range(MAX_RECORDINGS + 1)]
+    reader = FakeAudio({f"F{i}": Heard("x" * 10, False) for i in range(MAX_RECORDINGS + 1)})
+
+    result = await collect([({"files": [f]}, "Felix") for f in files], FakeFetcher(), reader)
+
+    # The first takes 10 characters, the second gets the 2 left, the third finds the budget used up.
+    assert [t.text for t in result.transcripts] == ["x" * 10, "xx"]
+    assert result.transcripts[1].truncated
+    assert result.notes["F2"] == "[audio m2.mp3: left out, the other transcripts fill the space]"
+    assert reader.asked == ["F0", "F1"]
+
+    monkeypatch.setattr("app.files.MAX_TRANSCRIPT_TOTAL_CHARS", 1_000)
+    reader.asked.clear()
+    result = await collect([({"files": [f]}, "Felix") for f in files], FakeFetcher(), reader)
+    assert (
+        result.notes[f"F{MAX_RECORDINGS}"]
+        == f"[audio m{MAX_RECORDINGS}.mp3: left out, only the newest {MAX_RECORDINGS} recordings are transcribed]"
+    )
+    assert len(reader.asked) == MAX_RECORDINGS
+
+
+@pytest.mark.asyncio
+async def test_without_transcription_recordings_get_the_unreadable_note():
+    memo = slack_file("F1", "memo.m4a", "audio/mp4", pretty_type="MPEG 4 Audio")
+    result = await collect([({"files": [memo]}, "Felix")], FakeFetcher())
+    assert result.notes == {"F1": "[file memo.m4a: MPEG 4 Audio files cannot be read here]"}

@@ -4,7 +4,7 @@ import json
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import httpx
 import pytest
@@ -14,7 +14,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.agents import AgentSpec, AgentStore, SlackSettings  # noqa: E402
-from app.files import Download  # noqa: E402
+from app.files import Download, Saved  # noqa: E402
 from app.identity import IdentityService, KeyCache, SlackWorkspace  # noqa: E402
 from app.litellm_client import LiteLLMClient  # noqa: E402
 
@@ -27,7 +27,7 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
 
 class FakeFetcher:
-    """Slack file downloads by URL; records the URLs it was asked for."""
+    """Slack file downloads by URL, into memory or into a file; records the URLs it was asked for."""
 
     def __init__(self, files: dict[str, Download | Exception] | None = None):
         self.files = files or {}
@@ -41,6 +41,11 @@ class FakeFetcher:
         if len(result.data) > max_bytes:
             return Download(result.data[:max_bytes], result.content_type, complete=False)
         return result
+
+    async def save(self, url: str, dest: BinaryIO, *, max_bytes: int) -> Saved:
+        download = await self.fetch(url, max_bytes=max_bytes)
+        dest.write(download.data)
+        return Saved(download.content_type, download.complete)
 
 
 def slack_file(file_id: str, name: str, mimetype: str, **extra: Any) -> dict[str, Any]:
@@ -150,6 +155,9 @@ class FakeLiteLLM:
         self.requests: list[httpx.Request] = []
         self.stream_requests: list[dict[str, Any]] = []
         self.stream_auth: list[str] = []
+        self.transcript = "Wir beginnen mit dem Workshop."
+        self.transcription_responses: list[httpx.Response] = []
+        self.transcriptions: list[httpx.Request] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -170,6 +178,11 @@ class FakeLiteLLM:
                     }
                 ),
             )
+        if path == "/v1/audio/transcriptions":
+            self.transcriptions.append(request)
+            if self.transcription_responses:
+                return self.transcription_responses.pop(0)
+            return httpx.Response(200, json={"text": self.transcript})
         assert request.headers["authorization"] == f"Bearer {MINT_KEY}"
         if path == "/user/list":
             needle = request.url.params["user_email"].lower()

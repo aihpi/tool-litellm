@@ -1,16 +1,18 @@
-"""Files people attach in Slack: images and text files go to the agent, everything else gets a note.
+"""Files people attach in Slack: images, text files and recordings go to the agent, everything else gets a note.
 
 Images travel as A2A file parts and reach the model as images. Text files (plain text, CSV, JSON, Markdown and
-the like) become part of the prompt. Every attached file also gets a note on its message's line, so the model
-knows that a file exists even when it cannot read it, and can say so instead of guessing.
+the like) become part of the prompt. Audio and video files become part of the prompt as a Whisper transcript
+when transcription is on (see ``app.audio``). Every attached file also gets a note on its message's line, so the
+model knows that a file exists even when it cannot read it, and can say so instead of guessing.
 """
 
 from __future__ import annotations
 
+import contextlib
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, BinaryIO, Protocol
 from urllib.parse import urlsplit
 
 import httpx
@@ -31,6 +33,8 @@ TEXT_APPLICATION_TYPES = frozenset(
         "application/sql",
     }
 )
+# Video files whose sound Whisper can transcribe; vLLM decodes these containers with PyAV.
+VIDEO_TYPES = frozenset({"video/mp4", "video/quicktime", "video/webm", "video/x-matroska"})
 # Larger or unusual images (HEIC, TIFF) fall back to the biggest Slack thumbnail, at most 1024 px on the long side.
 THUMBNAIL_KEYS = ("thumb_1024", "thumb_960", "thumb_800", "thumb_720")
 MAX_IMAGES = 4
@@ -39,6 +43,11 @@ MAX_IMAGE_TOTAL_BYTES = 10_000_000
 MAX_TEXT_BYTES = 200_000
 MAX_TEXT_CHARS = 30_000
 MAX_TEXT_TOTAL_CHARS = 60_000
+# Recordings take a while each, so only the newest ones in a conversation are transcribed.
+MAX_RECORDINGS = 3
+# About two hours of speech; qwen3-8-27b reads 131,072 tokens.
+MAX_TRANSCRIPT_CHARS = 120_000
+MAX_TRANSCRIPT_TOTAL_CHARS = 150_000
 
 
 class FileFetchError(Exception):
@@ -53,8 +62,25 @@ class Download:
     """False when the file was longer than ``max_bytes`` and only its start was read."""
 
 
+@dataclass(frozen=True)
+class Saved:
+    """What ``Saver.save`` wrote into the file it was given."""
+
+    content_type: str
+    complete: bool
+    """False when the file was longer than ``max_bytes`` and only its start was written."""
+
+
 class Fetcher(Protocol):
     async def fetch(self, url: str, *, max_bytes: int) -> Download: ...
+
+
+class Saver(Protocol):
+    async def save(self, url: str, dest: BinaryIO, *, max_bytes: int) -> Saved: ...
+
+
+def _content_type(response: httpx.Response) -> str:
+    return response.headers.get("content-type", "").split(";")[0].strip().lower()
 
 
 class SlackFileFetcher:
@@ -64,7 +90,8 @@ class SlackFileFetcher:
         self._token = token
         self._http = http or httpx.AsyncClient(timeout=timeout)
 
-    async def fetch(self, url: str, *, max_bytes: int) -> Download:
+    @contextlib.asynccontextmanager
+    async def _response(self, url: str) -> AsyncIterator[httpx.Response]:
         parts = urlsplit(url)
         host = (parts.hostname or "").lower()
         # The bot token goes to Slack only. httpx drops it on redirects to another host.
@@ -75,15 +102,30 @@ class SlackFileFetcher:
             async with self._http.stream("GET", url, headers=headers, follow_redirects=True) as response:
                 if response.status_code != 200:
                     raise FileFetchError(f"HTTP {response.status_code}")
-                content_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
-                data = bytearray()
-                async for chunk in response.aiter_bytes():
-                    data.extend(chunk)
-                    if len(data) > max_bytes:
-                        return Download(bytes(data[:max_bytes]), content_type, complete=False)
+                yield response
         except httpx.HTTPError as exc:
             raise FileFetchError(type(exc).__name__) from exc
-        return Download(bytes(data), content_type, complete=True)
+
+    async def fetch(self, url: str, *, max_bytes: int) -> Download:
+        async with self._response(url) as response:
+            data = bytearray()
+            async for chunk in response.aiter_bytes():
+                data.extend(chunk)
+                if len(data) > max_bytes:
+                    return Download(bytes(data[:max_bytes]), _content_type(response), complete=False)
+            return Download(bytes(data), _content_type(response), complete=True)
+
+    async def save(self, url: str, dest: BinaryIO, *, max_bytes: int) -> Saved:
+        """Stream the file into ``dest``, so a large recording never sits in memory."""
+        async with self._response(url) as response:
+            written = 0
+            async for chunk in response.aiter_bytes():
+                if written + len(chunk) > max_bytes:
+                    dest.write(chunk[: max_bytes - written])
+                    return Saved(_content_type(response), complete=False)
+                dest.write(chunk)
+                written += len(chunk)
+            return Saved(_content_type(response), complete=True)
 
 
 @dataclass(frozen=True)
@@ -101,11 +143,35 @@ class TextFile:
     truncated: bool
 
 
+@dataclass(frozen=True)
+class Heard:
+    """What Whisper heard in one recording."""
+
+    text: str
+    truncated: bool
+
+
+class AudioReader(Protocol):
+    """Turns one audio or video file into a transcript, or says why it could not."""
+
+    async def read(self, f: Mapping[str, Any], name: str, mime_type: str) -> Heard | str: ...
+
+
+@dataclass(frozen=True)
+class Transcript:
+    name: str
+    author: str
+    text: str
+    truncated: bool
+
+
 @dataclass
 class Attachments:
     images: list[Image] = field(default_factory=list)
     """Newest first."""
     texts: list[TextFile] = field(default_factory=list)
+    """Newest first."""
+    transcripts: list[Transcript] = field(default_factory=list)
     """Newest first."""
     notes: dict[str, str] = field(default_factory=dict)
     """File id -> what the model reads about that file on its message's line."""
@@ -114,8 +180,14 @@ class Attachments:
         return [self.notes[f["id"]] for f in message_files(message) if f["id"] in self.notes]
 
     def text_block(self) -> str:
-        """The text files, oldest first, to go before the conversation; empty without text files."""
+        """Transcripts and text files, oldest first, to go before the conversation; empty without either."""
         blocks = []
+        for t in reversed(self.transcripts):
+            cut = "\n[The recording goes on; only the start of its transcript is shown.]" if t.truncated else ""
+            blocks.append(
+                f"[Transcript of {t.name}, attached by {t.author}. Whisper wrote it without speaker names "
+                f"and may have misheard words.]\n{t.text}{cut}\n[End of the transcript of {t.name}]"
+            )
         for f in reversed(self.texts):
             cut = "\n[The file goes on; only its start is shown.]" if f.truncated else ""
             blocks.append(f"[File {f.name}, attached by {f.author}]\n{f.text}{cut}\n[End of {f.name}]")
@@ -131,6 +203,10 @@ def message_files(message: Mapping[str, Any]) -> list[Mapping[str, Any]]:
 
 def is_text_type(mime_type: str) -> bool:
     return mime_type.startswith("text/") or mime_type in TEXT_APPLICATION_TYPES
+
+
+def is_recording_type(mime_type: str) -> bool:
+    return mime_type.startswith("audio/") or mime_type in VIDEO_TYPES
 
 
 def decode_text(data: bytes) -> str:
@@ -154,7 +230,7 @@ def _thumbnail(f: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _original_url(f: Mapping[str, Any]) -> str | None:
+def original_url(f: Mapping[str, Any]) -> str | None:
     url = f.get("url_private_download") or f.get("url_private")
     return url if isinstance(url, str) else None
 
@@ -167,14 +243,21 @@ def _is_sign_in_page(file_type: str, download: Download) -> bool:
     return False
 
 
-async def collect(messages: Iterable[tuple[Mapping[str, Any], str]], fetcher: Fetcher | None) -> Attachments:
+async def collect(
+    messages: Iterable[tuple[Mapping[str, Any], str]],
+    fetcher: Fetcher | None,
+    audio: AudioReader | None = None,
+) -> Attachments:
     """Read the files of ``(message, author name)`` pairs, given newest message first.
 
     Newer files win when a limit is reached, because the newest request usually refers to them.
+    Without ``audio``, recordings get the note for files that cannot be read.
     """
     result = Attachments()
     image_budget = MAX_IMAGE_TOTAL_BYTES
     text_budget = MAX_TEXT_TOTAL_CHARS
+    transcript_budget = MAX_TRANSCRIPT_TOTAL_CHARS
+    recordings = 0
     for message, author in messages:
         for f in message_files(message):
             name = str(f.get("name") or f.get("title") or "file")
@@ -203,6 +286,24 @@ async def collect(messages: Iterable[tuple[Mapping[str, Any], str]], fetcher: Fe
                         result.texts.append(text)
                         text_budget -= len(text.text)
                         note = f"[file {name}: its text is shown before the conversation]"
+            elif audio is not None and is_recording_type(mime_type):
+                kind = "audio" if mime_type.startswith("audio/") else "video"
+                if recordings >= MAX_RECORDINGS:
+                    note = f"[{kind} {name}: left out, only the newest {MAX_RECORDINGS} recordings are transcribed]"
+                elif transcript_budget <= 0:
+                    note = f"[{kind} {name}: left out, the other transcripts fill the space]"
+                else:
+                    recordings += 1
+                    heard = await audio.read(f, name, mime_type)
+                    if isinstance(heard, Heard):
+                        limit = min(MAX_TRANSCRIPT_CHARS, transcript_budget)
+                        text = heard.text[:limit]
+                        truncated = heard.truncated or len(heard.text) > limit
+                        result.transcripts.append(Transcript(name, author, text, truncated))
+                        transcript_budget -= len(text)
+                        note = f"[{kind} {name}: transcribed, the transcript is shown before the conversation]"
+                    else:
+                        note = f"[{kind} {name}: {heard}]"
             else:
                 kind = str(f.get("pretty_type") or f.get("filetype") or "this type of")
                 note = f"[file {name}: {kind} files cannot be read here]"
@@ -216,7 +317,7 @@ async def _read_image(
     """The image, or why it is missing."""
     limit = min(MAX_IMAGE_BYTES, budget)
     size = f.get("size") if isinstance(f.get("size"), int) else None
-    original = _original_url(f)
+    original = original_url(f)
     use_original = bool(original) and mime_type in IMAGE_TYPES and (size is None or size <= limit)
     url = original if use_original else _thumbnail(f)
     if fetcher is None:
@@ -241,7 +342,7 @@ async def _read_image(
 async def _read_text(
     f: Mapping[str, Any], mime_type: str, fetcher: Fetcher | None, limit: int, name: str, author: str
 ) -> TextFile | None:
-    url = _original_url(f)
+    url = original_url(f)
     if fetcher is None or not url:
         return None
     try:
