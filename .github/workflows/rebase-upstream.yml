@@ -253,6 +253,14 @@ jobs:
           git add aihpi
           git commit -m "chore(aihpi): re-sync whole-file copies onto upstream's new versions"
 
+      # The same tests as build-and-publish's fork-tests, on the merged tree before it
+      # lands. A re-synced copy that merges cleanly can still break: on 2026-12-13 upstream
+      # dropped an import our lines in ui_sso.py use, and every build failed for two days.
+      # apply.sh patches the working tree only; the push below sends the commits.
+      - name: Run fork tests on the merged tree
+        if: steps.check.outputs.ahead != '0'
+        uses: ./.github/actions/fork-tests
+
       - name: Push merged branch
         if: steps.check.outputs.ahead != '0'
         run: |
@@ -294,7 +302,7 @@ jobs:
             const prefix = "Merge conflict: upstream into aihpi-provider";
             const title = `${prefix} (run ${context.runId})`;
             const body = [
-              "The scheduled upstream merge had conflicts that Claude could not resolve automatically.",
+              "The scheduled upstream merge was not pushed: it had conflicts Claude could not resolve, a copy that needs a hand merge, or fork tests that fail on the merged tree. The workflow run shows which.",
               "",
               `Workflow run: ${runUrl}`,
               "",

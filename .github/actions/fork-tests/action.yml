@@ -1,0 +1,29 @@
+name: "Fork tests"
+description: >-
+  Install the proxy, apply the HPI patches and run the fork's tests against the
+  patched tree. Shared by build-and-publish and the nightly upstream merge, so
+  both run the same tests.
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      with:
+        python-version: "3.12"
+    - name: Set up uv
+      uses: ./.github/actions/setup-uv-with-retries
+    - name: Install dependencies
+      shell: bash
+      run: |
+        uv sync --frozen --extra proxy --extra extra_proxy --extra mcp --group dev --group proxy-dev
+        uv run --no-sync prisma generate --schema litellm/proxy/schema.prisma
+    - name: Apply HPI branding
+      shell: bash
+      run: bash aihpi/branding/apply.sh
+    - name: Run fork tests against the patched tree
+      shell: bash
+      run: |
+        uv run --no-sync pytest -q -n auto -p no:cacheprovider \
+          aihpi/ \
+          tests/test_litellm/proxy/management_endpoints/sso/test_custom_authentik_sso.py \
+          tests/unit/proxy/management_endpoints/test_ui_sso.py
