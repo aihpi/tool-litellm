@@ -121,7 +121,8 @@ print("  applied")
 PY
 
 # Since upstream #52789 both login cards render <LoginLogo />, so replacing that
-# component's body brands both. Whatever logo upstream puts inside, ours wins;
+# component's body brands both (and ControlPlaneLogin, which imports it since
+# upstream #54073). Whatever logo upstream puts inside, ours wins;
 # the build only fails if the component itself is renamed or removed.
 echo "Replacing login page logo with HPI title and logos..."
 if grep -q 'AI Model Hub' "$LOGIN_PAGE"; then
@@ -147,13 +148,14 @@ new = (
     "}\n"
 )
 src = open(path).read()
-logo = re.compile(r"^function LoginLogo\(\) \{\n.*?^\}\n", re.M | re.S)
+# Keeps an "export " prefix: other components import LoginLogo.
+logo = re.compile(r"^(export )?function LoginLogo\(\) \{\n.*?^\}\n", re.M | re.S)
 if len(logo.findall(src)) != 1 or "<LoginLogo />" not in src or "uiHref" not in src:
     raise SystemExit(
         f"ERROR: LoginLogo component not found in {path}; "
         "upstream changed the login page, update aihpi/branding/apply.sh"
     )
-open(path, "w").write(logo.sub(lambda _: new, src))
+open(path, "w").write(logo.sub(lambda m: (m.group(1) or "") + new, src))
 print(f"  applied to {src.count('<LoginLogo />')} login cards")
 PY
 fi

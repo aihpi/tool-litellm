@@ -118,7 +118,7 @@ The anchors are:
 
 | File | Anchor |
 |---|---|
-| `src/app/login/LoginPage.tsx` | the `function LoginLogo()` component, whose body is replaced with the HPI title and logos |
+| `src/app/login/LoginPage.tsx` | the `LoginLogo()` component (exported, also used by `ControlPlaneLogin`), whose body is replaced with the HPI title and logos |
 | `src/components/LeftNav.tsx` | `aria-label="LiteLLM home"` must exist (the logo is hidden by CSS, not removed) |
 | `src/app/layout.tsx` | the `export const metadata: Metadata = {...}` block |
 | `src/app/globals.css` | the `--primary` / `--primary-foreground` declarations |
