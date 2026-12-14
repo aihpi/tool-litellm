@@ -6,17 +6,23 @@ on:
     - cron: "0 3 * * *"
 
 permissions:
-  contents: write
-  issues: write
-  actions: write
+  contents: read
 
+# Four jobs so that upstream's code never runs next to UPSTREAM_MERGE_TOKEN, a PAT
+# with repo and workflow scope: merge-upstream merges and runs only our own scripts,
+# fork-tests runs upstream's code with a read-only token, and push gets the PAT on a
+# fresh runner. The merged commit travels between them as a git bundle.
 jobs:
   merge-upstream:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    outputs:
+      ahead: ${{ steps.check.outputs.ahead }}
+      conflicts: ${{ steps.conflicts.outputs.files }}
     steps:
-      # A PAT with the `workflow` scope is required. The default GITHUB_TOKEN is
-      # refused by the API whenever a push creates or updates anything under
-      # .github/workflows/, which happens every time upstream touches their CI.
+      # Only the push job uses the PAT; checking here fails the run before the merge work.
       - name: Check merge token is configured
         env:
           MERGE_TOKEN: ${{ secrets.UPSTREAM_MERGE_TOKEN }}
@@ -33,8 +39,7 @@ jobs:
         with:
           ref: aihpi-provider
           fetch-depth: 0
-          token: ${{ secrets.UPSTREAM_MERGE_TOKEN }}
-          persist-credentials: true
+          persist-credentials: false
 
       - name: Add upstream and fetch
         run: |
@@ -253,13 +258,79 @@ jobs:
           git add aihpi
           git commit -m "chore(aihpi): re-sync whole-file copies onto upstream's new versions"
 
-      - name: Push merged branch
+      - name: Bundle the merged commit
         if: steps.check.outputs.ahead != '0'
+        run: git bundle create merged.bundle origin/aihpi-provider..aihpi-provider
+
+      - name: Upload the merged commit
+        if: steps.check.outputs.ahead != '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: merged
+          path: merged.bundle
+          retention-days: 3
+
+      - name: Collect conflict files
+        if: failure()
+        id: conflicts
         run: |
-          git push origin aihpi-provider
+          files=$(git diff --name-only --diff-filter=U 2>/dev/null | sort -u)
+          {
+            echo "files<<EOF"
+            echo "$files"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+  # The same tests as build-and-publish's fork-tests, on the merged tree before it
+  # lands. A re-synced copy that merges cleanly can still break: on 2026-12-13 upstream
+  # dropped an import our lines in ui_sso.py use, and every build failed for two days.
+  fork-tests:
+    needs: merge-upstream
+    if: needs.merge-upstream.outputs.ahead != '0'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: aihpi-provider
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: merged
+      - name: Check out the merged commit
+        run: |
+          git fetch merged.bundle aihpi-provider
+          git checkout --detach FETCH_HEAD
+      - uses: ./.github/actions/fork-tests
+
+  push:
+    needs: [merge-upstream, fork-tests]
+    if: needs.merge-upstream.outputs.ahead != '0'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      # A PAT with the `workflow` scope is required. The default GITHUB_TOKEN is
+      # refused by the API whenever a push creates or updates anything under
+      # .github/workflows/, which happens every time upstream touches their CI.
+      - uses: actions/checkout@v4
+        with:
+          ref: aihpi-provider
+          fetch-depth: 0
+          token: ${{ secrets.UPSTREAM_MERGE_TOKEN }}
+          persist-credentials: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: merged
+      - name: Push merged branch
+        run: |
+          git fetch merged.bundle aihpi-provider
+          git push origin FETCH_HEAD:refs/heads/aihpi-provider
 
       - name: Trigger build-and-publish workflow
-        if: steps.check.outputs.ahead != '0'
         uses: actions/github-script@v7
         with:
           script: |
@@ -270,31 +341,26 @@ jobs:
               ref: "aihpi-provider",
             });
 
-      - name: Collect conflict files
-        if: failure()
-        id: conflicts
-        run: |
-          files=$(git diff --name-only --diff-filter=U 2>/dev/null | sort -u)
-          if [ -z "$files" ]; then
-            files="(conflict resolution failed; check the workflow logs)"
-          fi
-          {
-            echo "files<<EOF"
-            echo "$files"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Create issue on unresolved conflict
-        if: failure()
+  report:
+    needs: [merge-upstream, fork-tests, push]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Create issue on a failed merge
         uses: actions/github-script@v7
+        env:
+          # Via env, not pasted into the script: the file names come from upstream.
+          CONFLICTS: ${{ needs.merge-upstream.outputs.conflicts }}
         with:
           script: |
             const runUrl = `https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-            const files = `${{ steps.conflicts.outputs.files }}`;
+            const files = process.env.CONFLICTS || "(none; check the workflow logs)";
             const prefix = "Merge conflict: upstream into aihpi-provider";
             const title = `${prefix} (run ${context.runId})`;
             const body = [
-              "The scheduled upstream merge had conflicts that Claude could not resolve automatically.",
+              "The scheduled upstream merge was not pushed: it had conflicts Claude could not resolve, a copy that needs a hand merge, or fork tests that fail on the merged tree. The workflow run shows which.",
               "",
               `Workflow run: ${runUrl}`,
               "",

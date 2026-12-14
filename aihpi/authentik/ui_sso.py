@@ -1618,7 +1618,7 @@ def authentik_response_convertor(
 
 def apply_authentik_access_token_claims(
     access_token_str: Optional[str],
-    result: Union[OpenID, dict],
+    result: OpenID | dict,
     sso_jwt_handler: Optional[ClaimReading] = None,
 ) -> None:
     if not access_token_str or isinstance(result, dict):
@@ -1648,7 +1648,7 @@ async def get_authentik_sso_response(
     sso_jwt_handler: Optional[ClaimReading],
     authentik_client_id: str,
     redirect_url: str,
-) -> tuple[Union[OpenID, dict], Optional[dict]]:
+) -> tuple[OpenID | dict, Optional[dict]]:
     from fastapi_sso.sso.generic import create_provider
 
     authentik_client_secret = os.getenv("AUTHENTIK_CLIENT_SECRET", None)
