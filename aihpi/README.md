@@ -183,6 +183,12 @@ deletions are never dropped. Everything else, including the staging commits that
 goes on to the LLM resolver and then to an issue. Repeat failures comment on the open issue instead
 of opening a new one.
 
+The merge also stops, and opens the same issue, when the fork tests fail on the merged tree: a copy
+can re-sync without conflicts and still break, as on 2026-12-13 when upstream dropped an import our
+lines in `ui_sso.py` used (#262). The tests run in their own job with a read-only token, and only
+the push job, on a fresh runner, holds `UPSTREAM_MERGE_TOKEN`, so upstream's code and its
+dependencies never run next to that token. The merged commit moves between the jobs as a git bundle.
+
 When upstream moves a directory, git moves our files in it along and reports each as a "file
 location" conflict (`AU` in `git status`). The script leaves those alone, binary files included.
 Accept the new location with `git add`, then point `branding/apply.sh` and `manifest.txt` at the new
